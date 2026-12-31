@@ -37,7 +37,7 @@ typedef enum
 // It is bound as a constant buffer so the size must be a multiple of 16 bytes.
 typedef struct
 {
-    hk_f32_4x4 global_transform; // align: 16
+    hk_f32_4x4 model_from_node; // align: 16
     i32 vertex_offset;
     i32 index_offset;
     i32 material_id;
@@ -710,23 +710,22 @@ update_app(hk_assets* assets,
     }
 
     // Compute transformation matrices.
-    hk_f32_4x4 world_from_model
-        = hk_f32_4x4_world_from_model(app_state.scaling,
-                                      app_state.rotation,
-                                      app_state.translation);
+    hk_f32_4x4 world_from_model = hk_f32_4x4_affine(app_state.scaling,
+                                                    app_state.rotation,
+                                                    app_state.translation);
     hk_f32_3x camera_position
         = hk_camera_get_cartesian_position(&app_state.camera);
     hk_f32_4x4 view_from_world
-        = hk_f32_4x4_view_from_world(camera_position,
-                                     app_state.camera.focal_point,
-                                     app_state.camera.up_axis);
+        = hk_f32_4x4_look_at(camera_position,
+                             app_state.camera.focal_point,
+                             app_state.camera.up_axis);
     hk_f32_4x4 view_from_model
         = hk_f32_4x4_mul(view_from_world, world_from_model);
-    hk_f32_4x4 clip_from_view = hk_f32_4x4_clip_from_view_perspective(
-        0.075f,
-        render_res.width / render_res.height,
-        0.01f,
-        16.0f);
+    hk_f32_4x4 clip_from_view
+        = hk_f32_4x4_perspective(0.075f,
+                                 render_res.width / render_res.height,
+                                 0.01f,
+                                 16.0f);
 
     // Get drawables.
     hk_f32_4x4* joint_transforms = 0;
@@ -924,7 +923,7 @@ update_app(hk_assets* assets,
                                  &per_draw_data,
                                  err);
                 *per_draw_data
-                    = (per_draw){.global_transform = d->global_transform,
+                    = (per_draw){.model_from_node = d->model_from_node,
                                  .vertex_offset = d->vertex_offset,
                                  .index_offset = d->index_offset,
                                  .material_id = d->material_id,
