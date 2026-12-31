@@ -1,4 +1,5 @@
 #define PI 3.14159265359f
+#define LIGHT_INTENSITY 3.0f
 
 #if defined(D3D11)
 #define CONSTANT_BUFFER(type, name, reg)                                       \
@@ -13,7 +14,7 @@
 
 struct per_draw
 {
-    float4x4 global_transform;
+    float4x4 model_from_node;
     int vertex_offset;
     int index_offset;
     int material_id;
@@ -24,8 +25,7 @@ struct per_frame
 {
     float4x4 world_from_model;
     float4x4 clip_from_world;
-    float3 camera_pos;
-    float _padding_0;
+    float3 camera_position;
 };
 
 struct vertex
@@ -55,9 +55,9 @@ struct vs_out
     float4 position : SV_POSITION; // clip space
     float3 normal : NORMAL;        // world space
     float3 tangent : TANGENT;      // world space
-    float3 bitangent : BITANGENT;  // world space
     float3 view_dir : VIEWDIR;     // world space (towards target)
     float2 tex_coord : TEXCOORD;   // texture space
+    float handedness : HANDEDNESS;
     float4 color : COLOR;
 };
 
@@ -122,34 +122,33 @@ vs(uint index_id : SV_VertexID)
             += v.joint_weights[i] * joint_transforms_sb[v.joint_ids[i]];
         joint_weight_sum += v.joint_weights[i];
     }
-    float4x4 world_from_model
-        = mul(per_frame_cb.world_from_model,
-              joint_weight_sum > 0.0f ? skin_transform
-                                      : per_draw_cb.global_transform);
+    float4x4 world_from_node = mul(
+        per_frame_cb.world_from_model,
+        joint_weight_sum > 0.0f ? skin_transform : per_draw_cb.model_from_node);
 
     vs_out o;
 
-    // NOTE: When multiplying the global transform, the w component must be
-    // 1.0f for position vectors and 0.0f for direction vectors.
+    // NOTE: When transforming the vertex positions into world space, the w
+    // component must be 1.0f for position vectors and 0.0f for direction
+    // vectors.
     o.position = mul(per_frame_cb.clip_from_world,
-                     mul(world_from_model, float4(v.position, 1.0f)));
+                     mul(world_from_node, float4(v.position, 1.0f)));
 
     // NOTE: Translation is ignored by casting to a 3x3 matrix.
     // NOTE: This assumes uniform scaling. For non-uniform scaling, use the
     // inverse transpose to undo the model matrix's scale transform but
     // preserve its rotation.
-    o.normal = normalize(mul((float3x3)world_from_model, v.normal));
-    o.tangent = normalize(mul((float3x3)world_from_model, v.tangent.xyz));
+    o.normal = normalize(mul((float3x3)world_from_node, v.normal));
+    o.tangent = normalize(mul((float3x3)world_from_node, v.tangent.xyz));
 
     // Reorthogonalize tangent with respect to normal using Gram-Schmidt.
     o.tangent = normalize(o.tangent - (dot(o.tangent, o.normal) * o.normal));
 
-    o.bitangent = normalize(cross(o.normal, o.tangent) * v.tangent.w);
-
-    o.view_dir = mul(world_from_model, float4(v.position, 1.0f)).xyz
-                 - per_frame_cb.camera_pos;
+    o.view_dir = mul(world_from_node, float4(v.position, 1.0f)).xyz
+                 - per_frame_cb.camera_position;
 
     o.tex_coord = v.tex_coord;
+    o.handedness = v.tangent.w;
     o.color = v.color;
 
     return o;
@@ -228,7 +227,7 @@ get_metallic(int tex_offset, float2 tex_coord, material_properties mp)
         metallic *= textures[tex_offset + 1].Sample(ss, tex_coord).b;
     }
 
-    return metallic;
+    return saturate(metallic);
 }
 
 float
@@ -240,7 +239,7 @@ get_roughness(int tex_offset, float2 tex_coord, material_properties mp)
         roughness *= textures[tex_offset + 1].Sample(ss, tex_coord).g;
     }
 
-    return roughness;
+    return clamp(roughness, 0.04f, 1.0f);
 }
 
 float3
@@ -248,19 +247,24 @@ get_normal(int tex_offset,
            float2 tex_coord,
            float3 normal,
            float3 tangent,
-           float3 bitangent,
+           float handedness,
            material_properties mp)
 {
+    float3 n = normalize(normal);
+    float3 t = normalize(tangent);
+
     if (mp.has_texture & (1u << 2))
     {
         // NOTE: Normals are remapped from [0, 1] to [-1, 1] and transformed
         // from tangent space to world space.
         // NOTE: glTF normal maps are +Y/Green-up. green on bottom = hole,
         // green on top = bump
-        float3 tex_normal = textures[tex_offset + 2].Sample(ss, tex_coord).rgb;
-        tex_normal = (tex_normal * 2.0f) - 1.0f;
-        float3x3 tbn = transpose(float3x3(tangent, bitangent, normal));
-        return mul(tbn, tex_normal);
+        float3 normal_t = textures[tex_offset + 2].Sample(ss, tex_coord).rgb;
+        normal_t = (normal_t * 2.0f) - 1.0f;
+
+        float3 b = normalize(cross(n, t) * handedness);
+        float3x3 tbn = float3x3(t, b, n);
+        return normalize(mul(normal_t, tbn));
     }
     else
     {
@@ -299,7 +303,7 @@ ps(vs_out i)
                                i.tex_coord,
                                i.normal,
                                i.tangent,
-                               i.bitangent,
+                               i.handedness,
                                mp);
     float3 emissive = get_emissive(tex_offset, i.tex_coord, mp);
 
@@ -329,13 +333,19 @@ ps(vs_out i)
     float3 specular_brdf = (f * d * g) / max(0.0001f, 4.0f * n_dot_l * n_dot_v);
     float3 brdf = diffuse_brdf + specular_brdf;
 
-    float3 light_color = float3(1.0f, 1.0f, 1.0f);
+    float3 light_color
+        = float3(LIGHT_INTENSITY, LIGHT_INTENSITY, LIGHT_INTENSITY);
     float attenuation = 1.0f; // attenuation = 1.0f for directional lights
     float3 radiance = light_color * attenuation;
 
-    float3 ambient = base_color.rgb * float3(0.35f, 0.35f, 0.35f);
+    float3 sky = float3(0.25f, 0.25f, 0.28f);
+    float3 ground = float3(0.08f, 0.08f, 0.08f);
+    float up = n.y * 0.5f + 0.5f; // 0 = down, 1 = up
+    float3 ambient_color = lerp(ground, sky, up);
+    float3 ambient = base_color.rgb * ambient_color * 0.4f;
 
     float3 color = (brdf * radiance * n_dot_l) + ambient + emissive;
+    color = color / (color + 1.0f); // Reinhard
 
     ps_out o;
     o.color = float4(color, base_color.a);
